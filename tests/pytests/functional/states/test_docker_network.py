@@ -267,6 +267,31 @@ def test_present_with_reconnect(network, docker, docker_network, container, reco
         )
 
 
+def test_present_with_reconnect_gw_priority(network, docker, docker_network, container):
+    """
+    Test that a container which is reconnected to a replaced network keeps its
+    gateway priority
+    """
+    if docker.version()["ApiVersionInfo"] < (1, 48):
+        pytest.skip("gw_priority requires Docker API version 1.48 or newer")
+
+    with network() as net:
+        ret = docker_network.present(name=net.name, driver="bridge")
+        assert ret.result is True
+
+        docker.connect_container_to_network(container.name, net.name, gw_priority=1)
+
+        # Change the driver to force the network to be replaced
+        ret = docker_network.present(name=net.name, driver="macvlan", reconnect=True)
+        assert ret.result is True
+        assert ret.changes["reconnected"] == [container.name]
+
+        netinfo = docker.inspect_container(container.name)["NetworkSettings"][
+            "Networks"
+        ][net.name]
+        assert netinfo["GwPriority"] == 1
+
+
 def test_present_internal(network, docker, docker_network):
     with network() as net:
         ret = docker_network.present(name=net.name, internal=True)

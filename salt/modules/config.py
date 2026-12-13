@@ -85,7 +85,7 @@ DEFAULTS = {
     },
     "docker.exec_driver": "docker-exec",
     "docker.compare_container_networks": {
-        "static": ["Aliases", "Links", "IPAMConfig"],
+        "static": ["Aliases", "Links", "IPAMConfig", "GwPriority"],
         "automatic": ["IPAddress", "Gateway", "GlobalIPv6Address", "IPv6Gateway"],
     },
 }

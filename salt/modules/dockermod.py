@@ -1063,6 +1063,7 @@ def compare_container_networks(first, second):
     - **Aliases**
     - **Links**
     - **IPAMConfig**
+    - **GwPriority** (reported by Docker API version 1.48 or newer)
 
     The exception to this is if ``IPAMConfig`` is unset (i.e. null) in one
     container but not the other. This happens when no static IP configuration
@@ -1253,8 +1254,10 @@ def compare_container_networks(first, second):
                     ret.setdefault(net_name, {})[key] = {"old": None, "new": val}
         else:
             for key in compare_keys.get("static", []):
-                old_val = nets1[net_name][key]
-                new_val = nets2[net_name][key]
+                # Docker does not report keys which its API version does not know,
+                # for example GwPriority before API version 1.48.
+                old_val = nets1[net_name].get(key)
+                new_val = nets2[net_name].get(key)
                 for item in (old_val, new_val):
                     # Normalize for list order
                     try:
@@ -2604,14 +2607,44 @@ def version():
     return ret
 
 
+# The Docker API version which added the GwPriority field to endpoint configurations.
+GW_PRIORITY_MIN_API_VERSION = "1.48"
+
+
+def _create_endpoint_config(net_conf):
+    """
+    Return the endpoint configuration of a container in a network.
+
+    net_conf holds the arguments of docker-py's create_endpoint_config() and
+    optionally gw_priority, the priority of the network for providing the
+    container's default gateway. Raises SaltInvocationError if gw_priority is
+    not an integer and CommandExecutionError if the Docker API version is older
+    than GW_PRIORITY_MIN_API_VERSION.
+    """
+    net_conf = dict(net_conf)
+    gw_priority = net_conf.pop("gw_priority", None)
+    endpoint_config = _client_wrapper("create_endpoint_config", **net_conf)
+    if gw_priority is None:
+        return endpoint_config
+    if isinstance(gw_priority, bool) or not isinstance(gw_priority, int):
+        raise SaltInvocationError("gw_priority must be an integer")
+    api_version = __context__["docker.client"].api_version
+    if docker.utils.version_lt(api_version, GW_PRIORITY_MIN_API_VERSION):
+        raise CommandExecutionError(
+            f"gw_priority requires Docker API version {GW_PRIORITY_MIN_API_VERSION} "
+            f"or newer, but the Docker API version is {api_version}"
+        )
+    # docker-py does not accept gw_priority, but its endpoint configuration is a
+    # dict of Docker API fields, so the field is added to it directly.
+    endpoint_config["GwPriority"] = gw_priority
+    return endpoint_config
+
+
 def _create_networking_config(networks):
     log.debug("creating networking config from %s", networks)
     return _client_wrapper(
         "create_networking_config",
-        {
-            k: _client_wrapper("create_endpoint_config", **v)
-            for k, v in networks.items()
-        },
+        {k: _create_endpoint_config(v) for k, v in networks.items()},
     )
 
 
@@ -5480,12 +5513,20 @@ def connect_container_to_network(container, net_id, **kwargs):
     net_id
         Network name or ID
 
+    gw_priority
+        Priority of the network for providing the container's default gateway.
+        Of the container's networks, the one with the highest priority provides
+        it, and the default priority is 0. Requires Docker API version 1.48 or
+        newer. docker-py does not support this argument, so Salt sends the
+        request itself when it is given.
+
     CLI Examples:
 
     .. code-block:: bash
 
         salt myminion docker.connect_container_to_network web-1 mynet
         salt myminion docker.connect_container_to_network web-1 mynet ipv4_address=10.20.0.10
+        salt myminion docker.connect_container_to_network web-1 mynet gw_priority=1
         salt myminion docker.connect_container_to_network web-1 1f9d2454d0872b68dd9e8744c6e7a4c66b86f10abaccc21e14f7f014f729b2bc
     """
     kwargs = __utils__["args.clean_kwargs"](**kwargs)
@@ -5496,9 +5537,22 @@ def connect_container_to_network(container, net_id, **kwargs):
         net_id,
         kwargs,
     )
-    response = _client_wrapper(
-        "connect_container_to_network", container, net_id, **kwargs
-    )
+    if kwargs.get("gw_priority") is None:
+        kwargs.pop("gw_priority", None)
+        response = _client_wrapper(
+            "connect_container_to_network", container, net_id, **kwargs
+        )
+    else:
+        # docker-py's connect_container_to_network() does not accept gw_priority,
+        # so the same request is sent here, with an endpoint configuration which
+        # includes it.
+        data = {
+            "Container": container,
+            "EndpointConfig": _create_endpoint_config(kwargs),
+        }
+        url = _client_wrapper("_url", "/networks/{0}/connect", net_id)
+        response = _client_wrapper("_post_json", url, data=data)
+        _client_wrapper("_raise_for_status", response)
     log.debug(
         "Successfully connected container '%s' to network '%s'", container, net_id
     )

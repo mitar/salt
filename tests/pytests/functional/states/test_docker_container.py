@@ -943,6 +943,101 @@ def test_running_networks(
         assert ret.comment == expected
 
 
+def _skip_without_gw_priority(modules):
+    if modules.docker.version()["ApiVersionInfo"] < (1, 48):
+        pytest.skip("gw_priority requires Docker API version 1.48 or newer")
+
+
+def _default_gateway(modules, container_name):
+    route = modules.docker.run_stdout(container_name, "ip route show default")
+    # The output has the form "default via <gateway> dev <interface>".
+    return route.split()[2]
+
+
+@pytest.mark.slow_test
+def test_running_gw_priority(
+    docker_container, container_name, image, networks, modules
+):
+    """
+    Ensure that gw_priority selects the network which provides the default
+    gateway of the container, and that moving it to another network updates the
+    networks without replacing the container.
+    """
+    _skip_without_gw_priority(modules)
+
+    # Of otherwise equal networks, Docker chooses the one whose name sorts first,
+    # so gw_priority is set on the other one.
+    first, last = sorted(
+        (
+            networks.add(subnet="10.247.197.96/27"),
+            networks.add(subnet="10.247.197.128/27"),
+        ),
+        key=lambda net: net.name,
+    )
+
+    with networks:
+        kwargs = {
+            "name": container_name,
+            "image": image,
+            "networks": [first.name, {last.name: [{"gw_priority": 1}]}],
+            "shutdown_timeout": 1,
+        }
+        ret = docker_container.running(**kwargs)
+        assert ret.result is True
+
+        inspect_result = modules.docker.inspect_container(container_name)
+        connected_networks = inspect_result["NetworkSettings"]["Networks"]
+        assert connected_networks[first.name]["GwPriority"] == 0
+        assert connected_networks[last.name]["GwPriority"] == 1
+        assert _default_gateway(modules, container_name) == last.gateway
+        container_id = inspect_result["Id"]
+
+        # The same configuration changes nothing.
+        ret = docker_container.running(**kwargs)
+        assert ret.result is True
+        assert ret.changes == {}
+
+        kwargs["networks"] = [{first.name: [{"gw_priority": 1}]}, last.name]
+        ret = docker_container.running(**kwargs)
+        assert ret.result is True
+        assert ret.changes == {
+            "container": {
+                "Networks": {
+                    first.name: {"GwPriority": {"old": 0, "new": 1}},
+                    last.name: {"GwPriority": {"old": 1, "new": 0}},
+                }
+            }
+        }
+        assert modules.docker.inspect_container(container_name)["Id"] == container_id
+        assert _default_gateway(modules, container_name) == first.gateway
+
+
+@pytest.mark.slow_test
+def test_running_gw_priority_network_mode(
+    docker_container, container_name, image, modules, network
+):
+    """
+    Ensure that gw_priority is applied to the network which is connected when the
+    container is created, because it is its network_mode.
+    """
+    _skip_without_gw_priority(modules)
+
+    with network(subnet="10.247.197.96/27") as net:
+        ret = docker_container.running(
+            name=container_name,
+            image=image,
+            network_mode=net.name,
+            networks=[{net.name: [{"gw_priority": 2}]}],
+            shutdown_timeout=1,
+        )
+        assert ret.result is True
+
+        inspect_result = modules.docker.inspect_container(container_name)
+        assert (
+            inspect_result["NetworkSettings"]["Networks"][net.name]["GwPriority"] == 2
+        )
+
+
 def test_running_explicit_networks(
     docker_container, container_name, image, modules, network
 ):

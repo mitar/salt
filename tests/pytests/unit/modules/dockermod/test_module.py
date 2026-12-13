@@ -7,6 +7,7 @@ import logging
 import pytest
 
 import salt.loader
+import salt.modules.config
 import salt.modules.dockermod as docker_mod
 import salt.utils.platform
 import salt.utils.versions
@@ -644,6 +645,181 @@ def test_connect_container_to_network():
             with patch.object(docker_mod, "_get_client", get_client_mock):
                 docker_mod.connect_container_to_network("container", "foo")
     client.connect_container_to_network.assert_called_once_with("container", "foo")
+
+
+def _gw_priority_client(api_version):
+    """
+    Return a mocked docker-py client which builds real endpoint and networking
+    configurations, so that tests notice arguments which docker-py rejects.
+    """
+    client = Mock()
+    client.api_version = api_version
+    client.create_endpoint_config.side_effect = (
+        lambda **kwargs: docker.types.EndpointConfig(api_version, **kwargs)
+    )
+    client.create_networking_config.side_effect = docker.types.NetworkingConfig
+    client._url.return_value = (
+        f"http+docker://localhost/v{api_version}/networks/foo/connect"
+    )
+    return client
+
+
+def _connect_with_gw_priority(client, **kwargs):
+    __salt__ = {
+        "config.get": Mock(),
+        "mine.send": Mock(),
+    }
+    context = {"docker.exec_driver": "docker-exec"}
+    with patch.dict(docker_mod.__dict__, {"__salt__": __salt__}):
+        with patch.dict(docker_mod.__context__, context):
+            with patch.object(
+                docker_mod, "_get_client", MagicMock(return_value=client)
+            ):
+                return docker_mod.connect_container_to_network(
+                    "container", "foo", **kwargs
+                )
+
+
+@docker_older_than_1_5_0_skip_marker
+def test_connect_container_to_network_gw_priority():
+    """
+    test connect_container_to_network with gw_priority, which docker-py does not
+    accept, so the request is sent with GwPriority in the endpoint configuration
+    """
+    client = _gw_priority_client("1.48")
+    _connect_with_gw_priority(client, aliases=["bar"], gw_priority=1)
+    client.create_endpoint_config.assert_called_once_with(aliases=["bar"])
+    client._url.assert_called_once_with("/networks/{0}/connect", "foo")
+    client._post_json.assert_called_once_with(
+        "http+docker://localhost/v1.48/networks/foo/connect",
+        data={
+            "Container": "container",
+            "EndpointConfig": {"Aliases": ["bar"], "GwPriority": 1},
+        },
+    )
+    client._raise_for_status.assert_called_once_with(client._post_json.return_value)
+    client.connect_container_to_network.assert_not_called()
+
+
+@docker_older_than_1_5_0_skip_marker
+def test_connect_container_to_network_gw_priority_none():
+    """
+    test connect_container_to_network with gw_priority set to None, which uses
+    docker-py's connect_container_to_network() without gw_priority
+    """
+    client = _gw_priority_client("1.48")
+    _connect_with_gw_priority(client, aliases=["bar"], gw_priority=None)
+    client.connect_container_to_network.assert_called_once_with(
+        "container", "foo", aliases=["bar"]
+    )
+    client._post_json.assert_not_called()
+
+
+@docker_older_than_1_5_0_skip_marker
+def test_connect_container_to_network_gw_priority_old_api():
+    """
+    test connect_container_to_network with gw_priority and a Docker API version
+    which does not support it
+    """
+    client = _gw_priority_client("1.47")
+    with pytest.raises(CommandExecutionError) as excinfo:
+        _connect_with_gw_priority(client, gw_priority=1)
+    assert str(excinfo.value) == (
+        "gw_priority requires Docker API version 1.48 or newer, but the Docker "
+        "API version is 1.47"
+    )
+    client._post_json.assert_not_called()
+    client.connect_container_to_network.assert_not_called()
+
+
+@docker_older_than_1_5_0_skip_marker
+@pytest.mark.parametrize("gw_priority", [True, "1", 1.0])
+def test_connect_container_to_network_gw_priority_not_integer(gw_priority):
+    """
+    test connect_container_to_network with a gw_priority which is not an integer
+    """
+    client = _gw_priority_client("1.48")
+    with pytest.raises(SaltInvocationError) as excinfo:
+        _connect_with_gw_priority(client, gw_priority=gw_priority)
+    assert str(excinfo.value) == "gw_priority must be an integer"
+    client._post_json.assert_not_called()
+
+
+@docker_older_than_1_5_0_skip_marker
+def test_create_networking_config_gw_priority():
+    """
+    test that _create_networking_config adds GwPriority to the endpoint
+    configuration of networks which have gw_priority
+    """
+    client = _gw_priority_client("1.48")
+    with patch.dict(docker_mod.__context__, {}):
+        with patch.object(docker_mod, "_get_client", MagicMock(return_value=client)):
+            ret = docker_mod._create_networking_config(
+                {"net1": {"aliases": ["bar"]}, "net2": {"gw_priority": 1}}
+            )
+    assert ret == {
+        "EndpointsConfig": {
+            "net1": {"Aliases": ["bar"]},
+            "net2": {"GwPriority": 1},
+        }
+    }
+
+
+def _container_with_network(container_id, net_conf):
+    return {
+        "Id": container_id,
+        "Config": {"Hostname": container_id[:12]},
+        "NetworkSettings": {
+            "Networks": {
+                "net1": dict(
+                    {
+                        "Aliases": None,
+                        "Links": None,
+                        "IPAMConfig": None,
+                        "IPAddress": "172.19.0.2",
+                        "Gateway": "172.19.0.1",
+                        "GlobalIPv6Address": "",
+                        "IPv6Gateway": "",
+                    },
+                    **net_conf,
+                )
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "old_net_conf,new_net_conf,expected",
+    [
+        (
+            {"GwPriority": 0},
+            {"GwPriority": 1},
+            {"net1": {"GwPriority": {"old": 0, "new": 1}}},
+        ),
+        ({"GwPriority": 1}, {"GwPriority": 1}, {}),
+        ({"GwPriority": 0}, {"GwPriority": 0}, {}),
+        # Docker before API version 1.48 does not report GwPriority.
+        ({}, {}, {}),
+    ],
+)
+def test_compare_container_networks_gw_priority(old_net_conf, new_net_conf, expected):
+    """
+    test that compare_container_networks compares GwPriority by default and
+    accepts inspect results without it
+    """
+    old = _container_with_network("a" * 64, old_net_conf)
+    new = _container_with_network("b" * 64, new_net_conf)
+    __salt__ = {
+        "config.option": lambda key: salt.modules.config.DEFAULTS[key],
+    }
+    with patch.dict(docker_mod.__dict__, {"__salt__": __salt__}):
+        with patch.object(docker_mod, "state", MagicMock(return_value="running")):
+            with patch.object(
+                docker_mod,
+                "inspect_network",
+                MagicMock(return_value={"Containers": {old["Id"]: {}, new["Id"]: {}}}),
+            ):
+                assert docker_mod.compare_container_networks(old, new) == expected
 
 
 @docker_older_than_1_5_0_skip_marker

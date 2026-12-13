@@ -749,9 +749,9 @@ def present(
                     # so that we can report on which were disconnected.
                     disconnected_containers = copy.deepcopy(network["Containers"])
                     if not containers and reconnect:
-                        # Grab the links and aliases from each connected
-                        # container so that we have them when we attempt to
-                        # reconnect later
+                        # Grab the links, aliases and gateway priority from each
+                        # connected container so that we have them when we
+                        # attempt to reconnect later
                         for cid in disconnected_containers:
                             try:
                                 cinfo = __salt__["docker.inspect_container"](cid)
@@ -761,12 +761,17 @@ def present(
                                 # placing the empty list inside the dict.get
                                 net_links = netinfo.get("Links") or []
                                 net_aliases = netinfo.get("Aliases") or []
+                                net_gw_priority = netinfo.get("GwPriority")
                                 if net_links:
                                     disconnected_containers[cid]["Links"] = net_links
                                 if net_aliases:
                                     disconnected_containers[cid][
                                         "Aliases"
                                     ] = net_aliases
+                                if net_gw_priority:
+                                    disconnected_containers[cid][
+                                        "GwPriority"
+                                    ] = net_gw_priority
                             except (CommandExecutionError, KeyError, ValueError):
                                 continue
 
@@ -846,6 +851,7 @@ def present(
                     ("IPv6Address", "ipv6_address"),
                     ("Links", "links"),
                     ("Aliases", "aliases"),
+                    ("GwPriority", "gw_priority"),
                 ):
                     try:
                         connect_kwargs[arg_name] = connect_info[key_name]

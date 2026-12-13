@@ -410,7 +410,25 @@ def running(
 
     The supported arguments are the ones from the docker-py's
     `connect_container_to_network`_ function (other than ``container`` and
-    ``net_id``).
+    ``net_id``), and ``gw_priority``, which docker-py does not support.
+
+    ``gw_priority`` sets the priority of the network for providing the
+    container's default gateway: of the container's networks, the one with the
+    highest priority provides it, and the default priority is 0. It requires
+    Docker API version 1.48 or newer. In the example below, ``public`` provides
+    the default gateway of the container. Without ``gw_priority``, Docker would
+    choose ``backend``, because of otherwise equal networks it chooses the one
+    whose name sorts first:
+
+    .. code-block:: yaml
+
+        foo:
+          docker_container.running:
+            - image: myuser/myimage:foo
+            - networks:
+              - backend
+              - public:
+                - gw_priority: 1
 
     .. important::
         Unlike with the arguments described in the **CONTAINER CONFIGURATION
